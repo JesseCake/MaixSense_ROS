@@ -62,7 +62,9 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
   float uvf_parms[4];
   int camera_unit_mm_{0};  // 0 = non-linear; >0 = mm per step
   int resolution_;
+  bool screen_;
   bool mid_frame_{false};
+  int last_id_{-1};
   rclcpp::Time frame_start_;
   Clock::time_point last_frame_;
 
@@ -74,10 +76,12 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
   SipeedTOF_MSA010_Publisher() : Node("sipeed_tof_ms_a010") {
     const std::string device =
         this->declare_parameter<std::string>("device", "/dev/ttyUSB0");
-    resolution_ = this->declare_parameter<int>("resolution", 50);
+    resolution_ = this->declare_parameter<int>("resolution", 100);
     if (resolution_ != 100 && resolution_ != 50 && resolution_ != 25) {
       throw std::runtime_error("resolution must be 100, 50 or 25");
     }
+
+    screen_ = this->declare_parameter<bool>("screen", false);
 
     ser_ = std::make_unique<Serial>(device);
     if (!ser_->is_open()) throw std::runtime_error("can't open " + device);
@@ -103,7 +107,7 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
   }
 
   ~SipeedTOF_MSA010_Publisher() {
-    if (ser_ && ser_->is_open()) stop_streaming();
+    if (ser_ && ser_->is_open()) stop_streaming(true);
   }
 
   // Waits briefly for data and publishes any complete frames. Throws if the
@@ -121,8 +125,10 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
         mid_frame_ = false;
         const bool expected = f->frame_head.resolution_rows == resolution_ &&
                               f->frame_head.resolution_cols == resolution_;
-        // Frames still in the pipe from before setup can be another size.
-        if (expected) {
+        // Frames still in the pipe from before setup can be another size, and
+        // small frames are sent several times over with the same number.
+        if (expected && f->frame_head.frame_id != last_id_) {
+          last_id_ = f->frame_head.frame_id;
           last_frame_ = Clock::now();
           publish_frame(f, frame_start_);
         }
@@ -166,14 +172,14 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
   }
 
   // The sensor ignores most commands while streaming, so pause it first.
-  void stop_streaming() {
+  void stop_streaming(bool screen) {
     command("AT+ISP=0");
-    command("AT+DISP=1");
+    command(screen ? "AT+DISP=1" : "AT+DISP=0");
     command("AT+ISP=1");
   }
 
   bool set_up_sensor() {
-    stop_streaming();
+    stop_streaming(screen_);
     if (!ok(command("AT"))) return false;
     if (!read_calibration(command("AT+COEFF?"))) return false;
 
@@ -187,7 +193,9 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     if (!unit) return false;
     camera_unit_mm_ = *unit;
 
-    *ser_ << "AT+DISP=3\r";  // the reply is mixed in with the first frames
+    // 3 = screen and USB, 2 = USB only. The screen slows the sensor down. The
+    // reply is mixed in with the first frames, so it isn't checked.
+    *ser_ << (screen_ ? "AT+DISP=3\r" : "AT+DISP=2\r");
     return true;
   }
 
