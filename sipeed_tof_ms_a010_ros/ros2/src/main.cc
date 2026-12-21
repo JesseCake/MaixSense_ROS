@@ -15,6 +15,62 @@
 #include "frame_struct.h"
 #include "serial.hh"
 
+#include <optional>
+#include <limits>
+#include <cctype>
+#include <sstream>
+
+
+// ----------------- Helpers for UNIT handling -----------------
+static std::optional<int> query_unit_from_camera(Serial &ser) {
+  ser << "AT+UNIT?\r";
+
+  std::string resp;
+  ser >> resp;                       // read once
+  if (resp.empty()) return std::nullopt;
+
+  // Some firmwares split the reply; look for UNIT=, otherwise try one more read
+  auto pos = resp.find("UNIT=");
+  if (pos == std::string::npos) {
+    std::string resp2;
+    ser >> resp2;                    // read again
+    if (!resp2.empty()) {
+      resp += resp2;                 // append in case it's split
+      pos = resp.find("UNIT=");
+    }
+    if (pos == std::string::npos) return std::nullopt;
+  }
+
+  pos += 5; // after "UNIT="
+  int val = 0;
+  bool has_digit = false;
+  while (pos < resp.size() && std::isdigit(static_cast<unsigned char>(resp[pos]))) {
+    has_digit = true;
+    val = val * 10 + (resp[pos] - '0');
+    ++pos;
+  }
+  if (!has_digit) return std::nullopt;
+  return val; // 0 = non-linear; >0 = mm per step
+}
+
+inline float pixel_to_metres(uint8_t p, int unit_mm) {
+  // If your device uses 255 as invalid, change the guard accordingly.
+  //if (p == 0) return std::numeric_limits<float>::quiet_NaN();
+  // Consider 0 = no return, and 255 (~max code) = saturated / beyond range.
+  if (p == 0 || p >= 254) return std::numeric_limits<float>::quiet_NaN();
+
+  if (unit_mm == 0) {
+    // Default non-linear mapping: distance_mm = (p / 5.1)^2
+    const float t = static_cast<float>(p) / 5.1f;
+    return (t * t) / 1000.0f;  // metres
+  } else {
+    // Linear mapping: distance_mm = p * unit_mm
+    return (static_cast<float>(p) * static_cast<float>(unit_mm)) / 1000.0f; // metres
+  }
+}
+// -------------------------------------------------------------
+
+
 extern frame_t *handle_process(std::string s);
 
 using namespace std::chrono_literals;
@@ -24,6 +80,7 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
  private:
   Serial *pser;
   float uvf_parms[4];
+  int camera_unit_mm_{0};  // 0 = non-linear; >0 = mm per step
 
  public:
   SipeedTOF_MSA010_Publisher() : Node("sipeed_tof_ms_a010") {
@@ -106,6 +163,20 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
       // not this serial port
       return;
     }
+    
+    // --- Query UNIT mode once (0 = non-linear; >0 = mm per step) ---
+    {
+      auto q = query_unit_from_camera(ser);
+      if (q.has_value()) {
+        camera_unit_mm_ = *q;
+        RCLCPP_INFO(this->get_logger(), "A010 UNIT mode: %d", camera_unit_mm_);
+      } else {
+        camera_unit_mm_ = 0; // safest default: treat as non-linear
+        RCLCPP_WARN(this->get_logger(),
+                    "Could not read UNIT from camera; assuming UNIT=0 (non-linear).");
+      }
+    }
+
 
     publisher_depth =
         this->create_publisher<sensor_msgs::msg::Image>("depth", 10);
@@ -161,7 +232,11 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     pcmsg.width = cols;
     pcmsg.is_bigendian = false;
     pcmsg.point_step = 16;
-    pcmsg.row_step = pcmsg.point_step * rows;
+    
+    //small bug fix?
+    //pcmsg.row_step = pcmsg.point_step * rows;
+    pcmsg.row_step = pcmsg.point_step * pcmsg.width;
+    
     pcmsg.is_dense = false;
     pcmsg.fields.resize(pcmsg.point_step / 4);
     pcmsg.fields[0].name = "x";
@@ -193,7 +268,12 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
       for (int i = 0; i < pcmsg.width; i++) {
         float cx = (((float)i) - u0) / fox;
         float cy = (((float)j) - v0) / foy;
-        float dst = ((float)depth[j * (pcmsg.width) + i]) / 1000;
+        
+        //original source code was doing bad conversion assuming linear on mode 0
+        //float dst = ((float)depth[j * (pcmsg.width) + i]) / 1000;
+        const uint8_t p = depth[j * (pcmsg.width) + i];
+    	float dst = pixel_to_metres(p, camera_unit_mm_);  // metres
+    	
         float x = dst * cx;
         float y = dst * cy;
         float z = dst;
