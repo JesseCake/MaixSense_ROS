@@ -4,7 +4,7 @@
 
 class Serial {
  private:
-  const std::string &dev_path;
+  const std::string dev_path;
   void *priv = NULL;
 
   void *configure_serial();
@@ -15,6 +15,8 @@ class Serial {
   Serial();
   Serial(const std::string &dev_path);
   ~Serial();
+
+  bool is_open() const { return priv != NULL; }
 
   inline Serial &operator>>(std::string &s) {
     std::vector<uint8_t> v = this->readBytes();

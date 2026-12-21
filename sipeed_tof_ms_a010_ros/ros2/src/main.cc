@@ -1,229 +1,230 @@
 #include <cv_bridge/cv_bridge.hpp>
 
+#include <cctype>
 #include <chrono>
-#include <iostream>
+#include <limits>
+#include <memory>
 #include <opencv2/opencv.hpp>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
 #include <std_msgs/msg/header.hpp>
-#include <std_msgs/msg/string.hpp>
+#include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "cJSON.h"
 #include "frame_struct.h"
 #include "serial.hh"
 
-#include <optional>
-#include <limits>
-#include <cctype>
-#include <sstream>
+extern frame_t *handle_process(std::string s);
 
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
 
-// ----------------- Helpers for UNIT handling -----------------
-static std::optional<int> query_unit_from_camera(Serial &ser) {
-  ser << "AT+UNIT?\r";
-
-  std::string resp;
-  ser >> resp;                       // read once
-  if (resp.empty()) return std::nullopt;
-
-  // Some firmwares split the reply; look for UNIT=, otherwise try one more read
-  auto pos = resp.find("UNIT=");
-  if (pos == std::string::npos) {
-    std::string resp2;
-    ser >> resp2;                    // read again
-    if (!resp2.empty()) {
-      resp += resp2;                 // append in case it's split
-      pos = resp.find("UNIT=");
-    }
-    if (pos == std::string::npos) return std::nullopt;
-  }
-
-  pos += 5; // after "UNIT="
+// Reads the number after "KEY=". The sensor pads some values with spaces.
+static std::optional<int> parse_value(const std::string &reply,
+                                      const std::string &key) {
+  auto pos = reply.find("+" + key + "=");
+  if (pos == std::string::npos) return std::nullopt;
+  pos += key.size() + 2;
+  while (pos < reply.size() && reply[pos] == ' ') ++pos;
   int val = 0;
   bool has_digit = false;
-  while (pos < resp.size() && std::isdigit(static_cast<unsigned char>(resp[pos]))) {
+  while (pos < reply.size() &&
+         std::isdigit(static_cast<unsigned char>(reply[pos]))) {
     has_digit = true;
-    val = val * 10 + (resp[pos] - '0');
+    val = val * 10 + (reply[pos] - '0');
     ++pos;
   }
   if (!has_digit) return std::nullopt;
-  return val; // 0 = non-linear; >0 = mm per step
+  return val;
 }
 
-inline float pixel_to_metres(uint8_t p, int unit_mm) {
-  // If your device uses 255 as invalid, change the guard accordingly.
-  //if (p == 0) return std::numeric_limits<float>::quiet_NaN();
-  // Consider 0 = no return, and 255 (~max code) = saturated / beyond range.
+static inline float pixel_to_metres(uint8_t p, int unit_mm) {
+  // 0 = no return, 254 and up = saturated or beyond range
   if (p == 0 || p >= 254) return std::numeric_limits<float>::quiet_NaN();
 
   if (unit_mm == 0) {
     // Default non-linear mapping: distance_mm = (p / 5.1)^2
     const float t = static_cast<float>(p) / 5.1f;
-    return (t * t) / 1000.0f;  // metres
-  } else {
-    // Linear mapping: distance_mm = p * unit_mm
-    return (static_cast<float>(p) * static_cast<float>(unit_mm)) / 1000.0f; // metres
+    return (t * t) / 1000.0f;
   }
+  // Linear mapping: distance_mm = p * unit_mm
+  return (static_cast<float>(p) * static_cast<float>(unit_mm)) / 1000.0f;
 }
-// -------------------------------------------------------------
-
-
-extern frame_t *handle_process(std::string s);
-
-using namespace std::chrono_literals;
 
 class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
-#define ser (*pser)
  private:
-  Serial *pser;
+  std::unique_ptr<Serial> ser_;
   float uvf_parms[4];
   int camera_unit_mm_{0};  // 0 = non-linear; >0 = mm per step
+  int resolution_;
+  bool mid_frame_{false};
+  rclcpp::Time frame_start_;
+  Clock::time_point last_frame_;
+
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr publisher_depth;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
+      publisher_pointcloud;
 
  public:
   SipeedTOF_MSA010_Publisher() : Node("sipeed_tof_ms_a010") {
-    std::string s;
-    this->declare_parameter("device", "/dev/ttyUSB0");
-    rclcpp::Parameter device_param = this->get_parameter("device");
-    s = device_param.as_string();
-    pser = new Serial(s);
-    std::cout << "use device: " << s << std::endl;
-
-    ser << "AT+ISP=0\r";
-    do {
-      ser >> s;
-      std::cout << "AT+ISP=0: get dummy: " << s.size() << "\r";
-    } while(!s.empty());
-    std::cout << std::endl;
-    std::cout << "finish: " << "AT+ISP=0" << std::endl;
-
-    ser << "AT+DISP=1\r";
-    do {
-      ser >> s;
-      std::cout << "AT+DISP=1: get dummy: " << s.size() << "\r";
-    } while(!s.empty());
-    std::cout << std::endl;
-    std::cout << "finish: " << "AT+DISP=1" << std::endl;
-
-    ser << "AT+ISP=1\r";
-    do {
-      ser >> s;
-      std::cout << "AT+ISP=1: get dummy: " << s.size() << "\r";
-    } while(!s.empty());
-    std::cout << std::endl;
-    std::cout << "finish: " << "AT+ISP=1 " << s << std::endl;
-
-    ser << "AT\r";
-    ser >> s;
-    std::cout << "finish: " << "AT " << s << std::endl;
-    if (s.compare("OK\r\n")) {
-      // not this serial port
-      return;
+    const std::string device =
+        this->declare_parameter<std::string>("device", "/dev/ttyUSB0");
+    resolution_ = this->declare_parameter<int>("resolution", 50);
+    if (resolution_ != 100 && resolution_ != 50 && resolution_ != 25) {
+      throw std::runtime_error("resolution must be 100, 50 or 25");
     }
 
-    ser << "AT+COEFF?\r";
-    ser >> s;
-    std::cout << "finish: " << "AT+COEFF? " << s << std::endl;
-    if (s.compare("+COEFF=1\r\nOK\r\n")) {
-      // not this serial port
-      std::cout << "AT+COEFF error" << std::endl;
-      return;
-    }
+    ser_ = std::make_unique<Serial>(device);
+    if (!ser_->is_open()) throw std::runtime_error("can't open " + device);
 
-    s = s.substr(14, s.length() - 14);
-    std::cout << "s.substr" << std::endl;
-    if (s.length() == 0) {
-      ser >> s;
-    }
-    std::cout << "parse json" << std::endl;
-    // cout << s << endl;
-    cJSON *cparms = cJSON_ParseWithLength((const char *)s.c_str(), s.length());
-    uint32_t tmp;
-    uvf_parms[0] =
-        ((float)((cJSON_GetObjectItem(cparms, "fx")->valueint) / 262144.0f));
-    uvf_parms[1] =
-        ((float)((cJSON_GetObjectItem(cparms, "fy")->valueint) / 262144.0f));
-    uvf_parms[2] =
-        ((float)((cJSON_GetObjectItem(cparms, "u0")->valueint) / 262144.0f));
-    uvf_parms[3] =
-        ((float)((cJSON_GetObjectItem(cparms, "v0")->valueint) / 262144.0f));
-    std::cout << "fx: " << uvf_parms[0] << std::endl;
-    std::cout << "fy: " << uvf_parms[1] << std::endl;
-    std::cout << "u0: " << uvf_parms[2] << std::endl;
-    std::cout << "v0: " << uvf_parms[3] << std::endl;
-
-    /* do not delete it. It is waiting */
-    ser >> s;
-
-    ser << "AT+DISP=3\r";
-    ser >> s;
-    if (s.compare("OK\r\n")) {
-      // not this serial port
-      return;
-    }
-    
-    // --- Query UNIT mode once (0 = non-linear; >0 = mm per step) ---
-    {
-      auto q = query_unit_from_camera(ser);
-      if (q.has_value()) {
-        camera_unit_mm_ = *q;
-        RCLCPP_INFO(this->get_logger(), "A010 UNIT mode: %d", camera_unit_mm_);
-      } else {
-        camera_unit_mm_ = 0; // safest default: treat as non-linear
-        RCLCPP_WARN(this->get_logger(),
-                    "Could not read UNIT from camera; assuming UNIT=0 (non-linear).");
+    const int attempts = 4;
+    for (int i = 1; !set_up_sensor(); i++) {
+      if (i == attempts || !rclcpp::ok()) {
+        throw std::runtime_error("no usable reply from the sensor on " +
+                                 device);
       }
+      RCLCPP_WARN(this->get_logger(), "Sensor setup failed, trying again");
     }
-
+    RCLCPP_INFO(this->get_logger(),
+                "Sensor ready: %dx%d, unit %d, fx %.1f fy %.1f u0 %.1f v0 %.1f",
+                resolution_, resolution_, camera_unit_mm_, uvf_parms[0],
+                uvf_parms[1], uvf_parms[2], uvf_parms[3]);
 
     publisher_depth =
         this->create_publisher<sensor_msgs::msg::Image>("depth", 10);
     publisher_pointcloud =
         this->create_publisher<sensor_msgs::msg::PointCloud2>("cloud", 10);
-    timer_ = this->create_wall_timer(
-        30ms, std::bind(&SipeedTOF_MSA010_Publisher::timer_callback, this));
+    last_frame_ = Clock::now();
   }
 
-  ~SipeedTOF_MSA010_Publisher() {}
+  ~SipeedTOF_MSA010_Publisher() {
+    if (ser_ && ser_->is_open()) stop_streaming();
+  }
+
+  // Waits briefly for data and publishes any complete frames. Throws if the
+  // sensor goes quiet, so a launch file can restart the node.
+  void poll() {
+    std::string s;
+    *ser_ >> s;
+    if (!s.empty()) {
+      if (!mid_frame_) {
+        frame_start_ = this->get_clock()->now();
+        mid_frame_ = true;
+      }
+      while (frame_t *f = handle_process(s)) {
+        s.clear();
+        mid_frame_ = false;
+        const bool expected = f->frame_head.resolution_rows == resolution_ &&
+                              f->frame_head.resolution_cols == resolution_;
+        // Frames still in the pipe from before setup can be another size.
+        if (expected) {
+          last_frame_ = Clock::now();
+          publish_frame(f, frame_start_);
+        }
+        free(f);
+      }
+    } else {
+      // An unplugged port returns at once instead of waiting.
+      std::this_thread::sleep_for(5ms);
+    }
+    if (Clock::now() - last_frame_ > 3s) {
+      throw std::runtime_error("no frames from the sensor for 3 seconds");
+    }
+  }
 
  private:
-  rclcpp::TimerBase::SharedPtr timer_;
-  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr publisher_depth;
-  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
-      publisher_pointcloud;
+  // Collects incoming data until it has been quiet for the given time.
+  std::string read_until_quiet(std::chrono::milliseconds quiet,
+                               std::chrono::milliseconds limit) {
+    std::string all, s;
+    const auto start = Clock::now();
+    auto last = start;
+    while (Clock::now() - last < quiet && Clock::now() - start < limit) {
+      *ser_ >> s;
+      if (!s.empty()) {
+        all += s;
+        last = Clock::now();
+      } else {
+        std::this_thread::sleep_for(5ms);
+      }
+    }
+    return all;
+  }
 
-  void timer_callback() {
-    std::string s;
-    std::stringstream sstream;
-    frame_t *f;
-  _more:
-    ser >> s;
-    if (s.empty()) {
-      return;
+  std::string command(const std::string &cmd) {
+    *ser_ << cmd + "\r";
+    return read_until_quiet(300ms, 2000ms);
+  }
+
+  static bool ok(const std::string &reply) {
+    return reply.find("OK\r\n") != std::string::npos;
+  }
+
+  // The sensor ignores most commands while streaming, so pause it first.
+  void stop_streaming() {
+    command("AT+ISP=0");
+    command("AT+DISP=1");
+    command("AT+ISP=1");
+  }
+
+  bool set_up_sensor() {
+    stop_streaming();
+    if (!ok(command("AT"))) return false;
+    if (!read_calibration(command("AT+COEFF?"))) return false;
+
+    if (!ok(command("AT+BINN=" + std::to_string(100 / resolution_)))) {
+      return false;
     }
-    f = handle_process(s);
-    if (!f) {
-      goto _more;
+    const auto binning = parse_value(command("AT+BINN?"), "BINN");
+    if (binning != 100 / resolution_) return false;
+
+    const auto unit = parse_value(command("AT+UNIT?"), "UNIT");
+    if (!unit) return false;
+    camera_unit_mm_ = *unit;
+
+    *ser_ << "AT+DISP=3\r";  // the reply is mixed in with the first frames
+    return true;
+  }
+
+  bool read_calibration(const std::string &reply) {
+    const auto start = reply.find('{');
+    const auto end = reply.rfind('}');
+    if (start == std::string::npos || end == std::string::npos || end < start) {
+      return false;
     }
-    // cout << f << endl;
-    uint8_t rows, cols, *depth;
-    rows = f->frame_head.resolution_rows;
-    cols = f->frame_head.resolution_cols;
-    depth = f->payload;
+    cJSON *json = cJSON_ParseWithLength(reply.c_str() + start, end - start + 1);
+    if (!json) return false;
+    const char *names[4] = {"fx", "fy", "u0", "v0"};
+    bool good = true;
+    for (int i = 0; i < 4; i++) {
+      const cJSON *item = cJSON_GetObjectItem(json, names[i]);
+      if (!cJSON_IsNumber(item) || item->valueint <= 0) {
+        good = false;
+        break;
+      }
+      uvf_parms[i] = item->valueint / 262144.0f;
+    }
+    cJSON_Delete(json);
+    return good;
+  }
+
+  void publish_frame(frame_t *f, const rclcpp::Time &stamp) {
+    const uint8_t rows = f->frame_head.resolution_rows;
+    const uint8_t cols = f->frame_head.resolution_cols;
+    uint8_t *depth = f->payload;
     cv::Mat md(rows, cols, CV_8UC1, depth);
 
-    sstream << md.size();
-
     std_msgs::msg::Header header;
-    header.stamp = this->get_clock()->now();
+    header.stamp = stamp;
     header.frame_id = "tof";
 
     sensor_msgs::msg::Image msg_depth =
         *cv_bridge::CvImage(header, "mono8", md).toImageMsg().get();
-    RCLCPP_INFO(this->get_logger(), "Publishing: depth:%s",
-                sstream.str().c_str());
     publisher_depth->publish(msg_depth);
 
     sensor_msgs::msg::PointCloud2 pcmsg;
@@ -232,11 +233,7 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     pcmsg.width = cols;
     pcmsg.is_bigendian = false;
     pcmsg.point_step = 16;
-    
-    //small bug fix?
-    //pcmsg.row_step = pcmsg.point_step * rows;
     pcmsg.row_step = pcmsg.point_step * pcmsg.width;
-    
     pcmsg.is_dense = false;
     pcmsg.fields.resize(pcmsg.point_step / 4);
     pcmsg.fields[0].name = "x";
@@ -256,24 +253,24 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     pcmsg.fields[3].datatype = sensor_msgs::msg::PointField::UINT32;
     pcmsg.fields[3].count = 1;
 
-    float fox = uvf_parms[0];
-    float foy = uvf_parms[1];
-    float u0 = uvf_parms[2];
-    float v0 = uvf_parms[3];
+    // The calibration is always for 100x100, so scale it to this frame. Each
+    // pixel of a smaller frame covers several of the original ones.
+    const float sx = 100.0f / cols;
+    const float sy = 100.0f / rows;
+    float fox = uvf_parms[0] / sx;
+    float foy = uvf_parms[1] / sy;
+    float u0 = (uvf_parms[2] + 0.5f) / sx - 0.5f;
+    float v0 = (uvf_parms[3] + 0.5f) / sy - 0.5f;
 
     pcmsg.data.resize((pcmsg.height) * (pcmsg.width) * (pcmsg.point_step),
                       0x00);
     uint8_t *ptr = pcmsg.data.data();
-    for (int j = 0; j < pcmsg.height; j++)
-      for (int i = 0; i < pcmsg.width; i++) {
+    for (uint32_t j = 0; j < pcmsg.height; j++)
+      for (uint32_t i = 0; i < pcmsg.width; i++) {
         float cx = (((float)i) - u0) / fox;
         float cy = (((float)j) - v0) / foy;
-        
-        //original source code was doing bad conversion assuming linear on mode 0
-        //float dst = ((float)depth[j * (pcmsg.width) + i]) / 1000;
         const uint8_t p = depth[j * (pcmsg.width) + i];
-    	float dst = pixel_to_metres(p, camera_unit_mm_);  // metres
-    	
+        float dst = pixel_to_metres(p, camera_unit_mm_);
         float x = dst * cx;
         float y = dst * cy;
         float z = dst;
@@ -290,8 +287,6 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
         ptr += pcmsg.point_step;
       }
     publisher_pointcloud->publish(pcmsg);
-
-    free(f);
   }
 
   const uint8_t color_lut_jet[256][3] = {
@@ -363,8 +358,20 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
 
 int main(int argc, char const *argv[]) {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<SipeedTOF_MSA010_Publisher>());
+  int result = 0;
+  try {
+    auto node = std::make_shared<SipeedTOF_MSA010_Publisher>();
+    while (rclcpp::ok()) {
+      node->poll();
+      if (rclcpp::ok()) rclcpp::spin_some(node);
+    }
+  } catch (const std::exception &e) {
+    // Being stopped with Ctrl-C part-way through something isn't a failure.
+    if (rclcpp::ok()) {
+      RCLCPP_FATAL(rclcpp::get_logger("sipeed_tof_ms_a010"), "%s", e.what());
+      result = 1;
+    }
+  }
   rclcpp::shutdown();
-
-  return 0;
+  return result;
 }

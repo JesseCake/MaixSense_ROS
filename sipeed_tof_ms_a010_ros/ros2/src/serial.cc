@@ -26,7 +26,11 @@ Serial::Serial(const std::string &dev_path) : dev_path(dev_path) {
 }
 
 #ifndef WIN32
-Serial::~Serial() { delete (int *)this->priv; }
+#include <unistd.h>
+Serial::~Serial() {
+  if (this->priv) close(*(int *)this->priv);
+  delete (int *)this->priv;
+}
 #else
 #endif
 
@@ -111,8 +115,8 @@ static inline int serial_setup(int serial_port, unsigned int baudrate) {
       ~ONLCR;  // Prevent conversion of newline to carriage return/line feed
 
   tty.c_cc[VMIN] = 0;
-  tty.c_cc[VTIME] = 10;  // Wait for up to 1s (10 deciseconds), returning as
-                         // soon as any data is received.
+  tty.c_cc[VTIME] = 2;  // Wait for up to 0.2s (2 deciseconds), returning as
+                        // soon as any data is received.
 
   cfsetspeed(&tty, baudrate);
   // Save tty settings, also checking for error
