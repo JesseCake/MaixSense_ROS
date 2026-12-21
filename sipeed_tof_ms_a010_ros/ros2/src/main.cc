@@ -189,8 +189,14 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     const auto binning = parse_value(command("AT+BINN?"), "BINN");
     if (binning != 100 / resolution_) return false;
 
+    // The buttons on the sensor can change these, so don't rely on what it was
+    // left with. Unit 0 gives the finest steps up close.
+    if (!ok(command("AT+UNIT=0")) || !ok(command("AT+FPS=15")) ||
+        !ok(command("AT+AE=1"))) {
+      return false;
+    }
     const auto unit = parse_value(command("AT+UNIT?"), "UNIT");
-    if (!unit) return false;
+    if (unit != 0) return false;
     camera_unit_mm_ = *unit;
 
     // 3 = screen and USB, 2 = USB only. The screen slows the sensor down. The
