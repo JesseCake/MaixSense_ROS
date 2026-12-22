@@ -23,6 +23,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(OpenCV  REQUIRED)
 find_package(cv_bridge  REQUIRED)
@@ -30,7 +31,7 @@ find_package(cv_bridge  REQUIRED)
 
 add_executable(publisher src/main.cc src/cJSON.c src/serial.cc src/frame_handle.cc)
 # target_link_libraries(publisher)
-ament_target_dependencies(publisher rclcpp std_msgs sensor_msgs OpenCV cv_bridge)
+ament_target_dependencies(publisher rclcpp std_msgs sensor_msgs std_srvs OpenCV cv_bridge)
 install(TARGETS
   publisher
   DESTINATION lib/${PROJECT_NAME})

@@ -11,6 +11,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -63,6 +64,10 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
   int camera_unit_mm_{0};  // 0 = non-linear; >0 = mm per step
   int resolution_;
   bool screen_;
+  bool start_enabled_;
+  bool streaming_{false};
+  int failed_checks_{0};
+  Clock::time_point last_check_;
   bool mid_frame_{false};
   int last_id_{-1};
   rclcpp::Time frame_start_;
@@ -71,6 +76,7 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr publisher_depth;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
       publisher_pointcloud;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr enable_service_;
 
  public:
   SipeedTOF_MSA010_Publisher() : Node("sipeed_tof_ms_a010") {
@@ -82,6 +88,9 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     }
 
     screen_ = this->declare_parameter<bool>("screen", false);
+    // false: set up the sensor but leave its light off until ~/enable is
+    // called, for robots that bring their USB devices up one at a time
+    start_enabled_ = this->declare_parameter<bool>("start_enabled", true);
 
     ser_ = std::make_unique<Serial>(device);
     if (!ser_->is_open()) throw std::runtime_error("can't open " + device);
@@ -103,11 +112,34 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
         this->create_publisher<sensor_msgs::msg::Image>("depth", 10);
     publisher_pointcloud =
         this->create_publisher<sensor_msgs::msg::PointCloud2>("cloud", 10);
-    last_frame_ = Clock::now();
+    enable_service_ = this->create_service<std_srvs::srv::SetBool>(
+        "~/enable",
+        [this](const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
+               std::shared_ptr<std_srvs::srv::SetBool::Response> res) {
+          res->success = req->data ? resume() : pause();
+          res->message = streaming_ ? "streaming" : "paused";
+          RCLCPP_INFO(this->get_logger(), "%s %s",
+                      req->data ? "Enable:" : "Pause:", res->message.c_str());
+        });
+    last_check_ = Clock::now();
+    if (start_enabled_ && !resume()) {
+      throw std::runtime_error("the sensor would not start streaming");
+    }
+    if (!start_enabled_) {
+      RCLCPP_INFO(this->get_logger(), "Paused until ~/enable is called");
+    }
   }
 
   ~SipeedTOF_MSA010_Publisher() {
-    if (ser_ && ser_->is_open()) stop_streaming(true);
+    if (!ser_ || !ser_->is_open()) return;
+    if (start_enabled_) {
+      // Back to how it was bought: picture on the screen
+      command("AT+ISP=0");
+      command("AT+DISP=1");
+      command("AT+ISP=1");
+    } else {
+      pause();  // light off until it is next wanted
+    }
   }
 
   // Waits briefly for data and publishes any complete frames. Throws if the
@@ -115,6 +147,18 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
   void poll() {
     std::string s;
     *ser_ >> s;
+    if (!streaming_) {
+      // Paused: check now and then that the sensor still answers
+      if (s.empty()) std::this_thread::sleep_for(20ms);
+      if (Clock::now() - last_check_ > 10s) {
+        last_check_ = Clock::now();
+        failed_checks_ = ok(command("AT")) ? 0 : failed_checks_ + 1;
+        if (failed_checks_ >= 2) {
+          throw std::runtime_error("the paused sensor stopped answering");
+        }
+      }
+      return;
+    }
     if (!s.empty()) {
       if (!mid_frame_) {
         frame_start_ = this->get_clock()->now();
@@ -171,15 +215,36 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     return reply.find("OK\r\n") != std::string::npos;
   }
 
-  // The sensor ignores most commands while streaming, so pause it first.
-  void stop_streaming(bool screen) {
-    command("AT+ISP=0");
-    command(screen ? "AT+DISP=1" : "AT+DISP=0");
-    command("AT+ISP=1");
+  // Turns off the sensor's light and its stream, and checks it did. The
+  // sensor ignores most other commands while streaming.
+  bool pause() {
+    for (int i = 0; i < 3; i++) {
+      command("AT+ISP=0");
+      if (parse_value(command("AT+ISP?"), "ISP") == 0) {
+        streaming_ = mid_frame_ = false;
+        return true;
+      }
+    }
+    return false;
   }
 
+  bool resume() {
+    if (streaming_) return true;
+    // 3 = screen and USB, 2 = USB only. The screen slows the sensor down.
+    if (!ok(command(screen_ ? "AT+DISP=3" : "AT+DISP=2"))) return false;
+    // The reply is mixed in with the first frames, so it isn't checked; the
+    // frame watchdog in poll() notices if streaming doesn't start.
+    *ser_ << "AT+ISP=1\r";
+    streaming_ = true;
+    last_id_ = -1;
+    last_frame_ = Clock::now();
+    return true;
+  }
+
+  // Runs with the light off, so it draws little power while starting.
   bool set_up_sensor() {
-    stop_streaming(screen_);
+    if (!pause()) return false;
+    if (!ok(command("AT+DISP=0"))) return false;
     if (!ok(command("AT"))) return false;
     if (!read_calibration(command("AT+COEFF?"))) return false;
 
@@ -198,10 +263,6 @@ class SipeedTOF_MSA010_Publisher : public rclcpp::Node {
     const auto unit = parse_value(command("AT+UNIT?"), "UNIT");
     if (unit != 0) return false;
     camera_unit_mm_ = *unit;
-
-    // 3 = screen and USB, 2 = USB only. The screen slows the sensor down. The
-    // reply is mixed in with the first frames, so it isn't checked.
-    *ser_ << (screen_ ? "AT+DISP=3\r" : "AT+DISP=2\r");
     return true;
   }
 
